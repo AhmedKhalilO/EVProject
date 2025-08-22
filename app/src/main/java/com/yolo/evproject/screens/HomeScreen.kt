@@ -6,6 +6,9 @@ import android.content.Context
 import android.content.Intent
 import android.location.Location
 import android.net.Uri
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateIntAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -17,10 +20,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CarCrash
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -29,17 +29,16 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavController
 import com.yolo.evproject.Constants
 import com.yolo.evproject.dao.ChargingStation
-import com.yolo.evproject.screens.openGoogleMaps
-import kotlin.math.atan2
-import kotlin.math.cos
-import kotlin.math.sin
-import kotlin.math.sqrt
+import com.yolo.evproject.service.BatterySimulationService
+import com.yolo.evproject.viewmodel.BatteryViewModel
+
+import kotlin.math.*
 
 @SuppressLint("UnrememberedMutableState")
 @OptIn(ExperimentalMaterial3Api::class)
@@ -47,25 +46,39 @@ import kotlin.math.sqrt
 fun HomeScreen(
     navController: NavController,
     modifier: Modifier = Modifier,
-    viewModel: ChargingStationViewModel = viewModel()
-) {
-   // val stations by viewModel.stations
+    viewModel: ChargingStationViewModel = viewModel(),
+    batteryViewModel: BatteryViewModel,
 
-    val stations = viewModel.stations
-
+    ) {
+    val stations by viewModel.stations
     val currentLocation by viewModel.currentLocation
-
     val isLoading by viewModel.loadingStations
+    val currentAddress by viewModel.currentAddress
 
     val context = LocalContext.current
+    val batteryLevel by batteryViewModel.batteryLevel.collectAsState()
+    val isCharging by batteryViewModel.isCharging.collectAsState()
+    val range by batteryViewModel.range.collectAsState()
+    val showChargingAnimation by batteryViewModel.showChargingAnimation.collectAsState()
+    val showLowBatteryWarning by remember(batteryLevel, isCharging) {
+        derivedStateOf { batteryViewModel.shouldShowLowBatteryWarning() }
+    }
 
-
-
-
-
+    if (showLowBatteryWarning) {
+        LaunchedEffect(showLowBatteryWarning) {
+            // Vous pouvez afficher un Snackbar ou Dialog ici
+            println("⚠️ Batterie faible: $batteryLevel%")
+        }
+    }
     LaunchedEffect(Unit) {
         viewModel.startLocationUpdates()
+
+        // Démarrer le service
+        val serviceIntent = Intent(context, BatterySimulationService::class.java)
+        ContextCompat.startForegroundService(context, serviceIntent)
+
     }
+
 
     Scaffold(
         topBar = {
@@ -81,7 +94,7 @@ fun HomeScreen(
                                 tint = MaterialTheme.colorScheme.primary
                             )
                             Spacer(Modifier.width(4.dp))
-                            Text("Autour de vous", style = MaterialTheme.typography.bodySmall)
+                            Text(currentAddress, style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 },
@@ -103,43 +116,48 @@ fun HomeScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp)
         ) {
-            // 🔎 Barre de recherche
-            //  SearchBar()
-
             Spacer(Modifier.height(16.dp))
 
             // 🔋 État du véhicule
             VehicleStatusCard(
                 model = "Tesla Model 3",
-                batteryLevel = 78,
-                range = 320
+                batteryLevel = batteryLevel,
+                range = range,
+                isCharging = isCharging,
+                showChargingAnimation = showChargingAnimation,
+                onChargeAction = {
+                    if (isCharging) {
+                        batteryViewModel.stopCharging(context)
+                    } else {
+                        batteryViewModel.startCharging(context)
+                    }
+                }
             )
 
             Spacer(Modifier.height(16.dp))
 
             // ⚡ Actions rapides
-            QuickActionsSection(navController, context,currentLocation)
+            QuickActionsSection(navController, context, currentLocation)
 
             Spacer(Modifier.height(16.dp))
 
             // 📊 Statistiques
-            StationStatsSection(stations.value)
+            StationStatsSection(stations)
 
             Spacer(Modifier.height(16.dp))
 
             Box(
                 modifier = Modifier
-                    .fillMaxSize() // Remplit tout l'espace disponible
-                    .wrapContentSize(Alignment.Center) // Centre le contenu
+                    .fillMaxSize()
+                    .wrapContentSize(Alignment.Center)
             ) {
-                // ⭐ Stations proches
                 if (isLoading) {
                     CircularProgressIndicator()
                 } else {
                     NearbyStationsSection(
                         stations = remember(stations, currentLocation) {
-                            if (currentLocation == null || stations.value.isEmpty()) emptyList()
-                            else stations.value.sortedBy { station ->
+                            if (currentLocation == null || stations.isEmpty()) emptyList()
+                            else stations.sortedBy { station ->
                                 calculateDistance(
                                     currentLocation!!.latitude,
                                     currentLocation!!.longitude,
@@ -157,77 +175,153 @@ fun HomeScreen(
 
             // 🛟 Carte d'urgence
             EmergencyCard(
-                onEmergencyClick = { /* navController.navigate("emergency") */ }
+                onEmergencyClick = { navController.navigate("emergency") }
             )
         }
     }
-}
-
-/* ---------- Sections principales ---------- */
-
-@Composable
-private fun SearchBar() {
-    OutlinedTextField(
-        value = "",
-        onValueChange = {},
-        modifier = Modifier.fillMaxWidth(),
-        placeholder = { Text("Rechercher une station ou une adresse") },
-        leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
-        enabled = false
-    )
 }
 
 @Composable
 private fun VehicleStatusCard(
     model: String,
     batteryLevel: Int,
-    range: Int
+    range: Int,
+    isCharging: Boolean,
+    showChargingAnimation: Boolean,
+    onChargeAction: () -> Unit
 ) {
-    ElevatedCard(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.elevatedCardColors(
-            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.1f)
+    val animatedBatteryLevel by animateIntAsState(
+        targetValue = batteryLevel,
+        animationSpec = tween(durationMillis = 1000),
+        label = "batteryAnimation"
+    )
+
+    val animatedRange by animateIntAsState(
+        targetValue = range,
+        animationSpec = tween(durationMillis = 1000),
+        label = "rangeAnimation"
+    )
+
+    val batteryColor = when {
+        animatedBatteryLevel <= 20 -> Color(0xFFFF5252)
+        animatedBatteryLevel <= 50 -> Color(0xFFFFB74D)
+        else -> Color(0xFF66BB6A)
+    }
+
+    // ✅ Animation de pulsation pendant la charge
+    val pulseAlpha by animateFloatAsState(
+        targetValue = if (showChargingAnimation) 0.3f else 0f,
+        animationSpec = tween(durationMillis = 500),
+        label = "chargingPulse"
+    )
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onChargeAction() },
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer
         )
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Column {
-                Text(
-                    "Votre véhicule",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    model,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
+        Box {
+            // ✅ Effet de pulsation pendant la charge
+            if (showChargingAnimation) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(batteryColor.copy(alpha = pulseAlpha))
                 )
             }
 
-            Column(horizontalAlignment = Alignment.End) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        Icons.Outlined.BatteryChargingFull,
-                        contentDescription = "Batterie",
-                        tint = MaterialTheme.colorScheme.primary
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        "$batteryLevel%",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
+            Column(modifier = Modifier.padding(16.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column {
+                        Text(
+                            "Votre véhicule",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            model,
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        // ✅ Icône animée pendant la charge
+                        if (showChargingAnimation) {
+                            Icon(
+                                Icons.Outlined.BatteryChargingFull,
+                                contentDescription = "En charge",
+                                tint = batteryColor,
+                                modifier = Modifier.size(28.dp)
+                            )
+                        } else {
+                            Icon(
+                                Icons.Outlined.BatteryStd,
+                                contentDescription = "Batterie",
+                                tint = batteryColor,
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "$animatedBatteryLevel%",
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = batteryColor
+                        )
+                    }
                 }
-                Text(
-                    "$range km restants",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+
+                Spacer(Modifier.height(16.dp))
+
+                // ✅ Barre de progression avec animation
+                LinearProgressIndicator(
+                    progress = animatedBatteryLevel / 100f,
+                    color = batteryColor,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(12.dp)
+                        .clip(RoundedCornerShape(6.dp))
                 )
+
+                Spacer(Modifier.height(12.dp))
+
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        "$animatedRange km restants",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    if (isCharging || showChargingAnimation) {
+                        Text(
+                            "⚡ En charge",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(16.dp))
+
+                Button(
+                    onClick = onChargeAction,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isCharging) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.primary
+                    )
+                ) {
+                    Text(if (isCharging) "Arrêter la charge" else "Démarrer la charge")
+                }
             }
         }
     }
@@ -250,99 +344,21 @@ private fun QuickActionsSection(
                 label = "Voir la carte",
                 icon = Icons.Outlined.Map,
                 modifier = Modifier.weight(1f),
-                onClick = { openGoogleMaps(context = context,currentLocation!!.latitude ?: 0.0, currentLocation!!.longitude ?: 0.0) },
+                onClick = {
+                    currentLocation?.let {
+                        openGoogleMaps(context, it.latitude, it.longitude)
+                    }
+                }
             )
-/*            QuickAction(
-                label = "Historique",
-                icon = Icons.Outlined.History,
-                onClick = { navController.navigate("history") },
-                modifier = Modifier.weight(1f)
-            )*/
             QuickAction(
                 label = "Car Crash",
                 icon = Icons.Filled.CarCrash,
-                onClick = { navController.navigate(Constants.CAR_CRASH) },
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1f),
+                onClick = { navController.navigate(Constants.CAR_CRASH) }
             )
         }
     }
 }
-
-
-@Composable
-private fun StationStatsSection(stations: List<ChargingStation>) {
-
-    val availableCount = remember(stations) { countAvailableStations(stations) }
-    val occupiedCount = remember(stations) { countOccupiedStations(stations) }
-    val fastChargingCount = remember(stations) { countFastChargingStations(stations) }
-
-    Column {
-        Text(
-            "Résumé à proximité",
-            style = MaterialTheme.typography.titleMedium
-        )
-        Spacer(Modifier.height(8.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            StatCard(title = "Disponibles", value = "$availableCount", modifier = Modifier.weight(1f))
-            StatCard(title = "Occupées", value = "$occupiedCount",    modifier = Modifier.weight(1f))
-            StatCard(title = "Rapides (DC)", value = "$fastChargingCount",    modifier = Modifier.weight(1f))
-        }
-    }
-}
-
-@Composable
-private fun NearbyStationsSection(
-    stations: List<ChargingStation>,
-    currentLocation: Location? // Ajout du paramètre currentLocation
-) {
-
-    Column {
-        Text(
-            "Stations à proximité",
-            style = MaterialTheme.typography.titleMedium
-        )
-        Spacer(Modifier.height(8.dp))
-
-        if (stations.isEmpty()) {
-            Text(
-                "Aucune station disponible",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        } else {
-            stations.forEach { station ->
-                StationListItem(
-                    name = station.AddressInfo?.Title ?: "Station inconnue",
-                    area = listOfNotNull(
-                        station.AddressInfo?.AddressLine1,
-                        station.AddressInfo?.Town
-                    ).joinToString(", "),
-                    status = station.StatusType?.Title ?: "Inconnu",
-                    power = station.Connections?.get(0)?.PowerKW.toString() ?: "Puissance inconnue",
-                    distance = station.AddressInfo?.let { addressInfo ->
-                        addressInfo.Latitude?.let { lat ->
-                            addressInfo.Longitude?.let { lon ->
-                                "%.1f km".format(
-                                    calculateDistance(
-                                        currentLocation?.latitude ?: 0.0,
-                                        currentLocation?.longitude ?: 0.0,
-                                        lat,
-                                        lon
-                                    )
-                                )
-                            }
-                        } ?: "Distance inconnue"
-                    } ?: "Distance inconnue"
-                )
-            }
-        }
-    }
-}
-
-/* ---------- Composants réutilisables ---------- */
 
 @Composable
 private fun QuickAction(
@@ -388,6 +404,29 @@ private fun QuickAction(
 }
 
 @Composable
+private fun StationStatsSection(stations: List<ChargingStation>) {
+    val availableCount = remember(stations) { countAvailableStations(stations) }
+    val occupiedCount = remember(stations) { countOccupiedStations(stations) }
+    val fastChargingCount = remember(stations) { countFastChargingStations(stations) }
+
+    Column {
+        Text(
+            "Résumé à proximité",
+            style = MaterialTheme.typography.titleMedium
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            StatCard(title = "Disponibles", value = "$availableCount", modifier = Modifier.weight(1f))
+            StatCard(title = "Occupées", value = "$occupiedCount", modifier = Modifier.weight(1f))
+            StatCard(title = "Rapides (DC)", value = "$fastChargingCount", modifier = Modifier.weight(1f))
+        }
+    }
+}
+
+@Composable
 private fun StatCard(
     title: String,
     value: String,
@@ -401,7 +440,7 @@ private fun StatCard(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(12.dp,18.dp,12.dp,18.dp),
+                .padding(12.dp, 18.dp, 12.dp, 18.dp),
             verticalArrangement = Arrangement.SpaceBetween,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
@@ -415,6 +454,41 @@ private fun StatCard(
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold
             )
+        }
+    }
+}
+
+@Composable
+private fun NearbyStationsSection(
+    stations: List<ChargingStation>,
+    currentLocation: Location?
+) {
+    Column {
+        Text(
+            "Stations à proximité",
+            style = MaterialTheme.typography.titleMedium
+        )
+        Spacer(Modifier.height(8.dp))
+
+        if (stations.isEmpty()) {
+            Text(
+                "Aucune station disponible",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        } else {
+            stations.forEach { station ->
+                StationListItem(
+                    name = station.AddressInfo?.Title ?: "Station inconnue",
+                    area = listOfNotNull(
+                        station.AddressInfo?.AddressLine1,
+                        station.AddressInfo?.Town
+                    ).joinToString(", "),
+                    status = station.StatusType?.Title ?: "Inconnu",
+                    power = station.Connections?.firstOrNull()?.PowerKW?.toString() ?: "Puissance inconnue",
+                    distance = calculateStationDistance(currentLocation, station)
+                )
+            }
         }
     }
 }
@@ -546,7 +620,24 @@ private fun EmergencyCard(onEmergencyClick: () -> Unit) {
     }
 }
 
-
+private fun calculateStationDistance(currentLocation: Location?, station: ChargingStation): String {
+    return station.AddressInfo?.let { addressInfo ->
+        addressInfo.Latitude?.let { lat ->
+            addressInfo.Longitude?.let { lon ->
+                currentLocation?.let { loc ->
+                    "%.1f km".format(
+                        calculateDistance(
+                            loc.latitude,
+                            loc.longitude,
+                            lat,
+                            lon
+                        )
+                    )
+                }
+            }
+        }
+    } ?: "Distance inconnue"
+}
 
 // Fonction pour calculer la distance entre deux points
 fun calculateDistance(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
@@ -579,7 +670,7 @@ fun countOccupiedStations(stations: List<ChargingStation>): Int {
 fun countFastChargingStations(stations: List<ChargingStation>): Int {
     return stations.count { station ->
         station.Connections?.any { connection ->
-            connection.PowerKW?.let { it >= 50 } ?: false // DC rapide généralement > 50kW
+            connection.PowerKW?.let { it >= 50 } ?: false
         } ?: false
     }
 }
@@ -587,7 +678,7 @@ fun countFastChargingStations(stations: List<ChargingStation>): Int {
 fun openGoogleMaps(context: Context, latitude: Double, longitude: Double) {
     val uri = "geo:$latitude,$longitude"
     val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uri))
-    intent.setPackage("com.google.android.apps.maps") // Assure que c'est Google Maps
+    intent.setPackage("com.google.android.apps.maps")
     if (intent.resolveActivity(context.packageManager) != null) {
         context.startActivity(intent)
     }

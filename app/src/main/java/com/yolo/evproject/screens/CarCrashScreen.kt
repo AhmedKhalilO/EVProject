@@ -2,7 +2,6 @@ package com.yolo.evproject.screens
 
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -19,8 +18,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import androidx.core.net.toUri
+import com.yolo.evproject.dao.Mechanic
 
-data class Mechanic(val name: String, val phone: String)
 
 @Composable
 fun CarCrashScreen(navController: NavController) {
